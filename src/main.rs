@@ -24,7 +24,7 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, IsTerminal, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
@@ -1787,6 +1787,40 @@ fn dependency_exclusions(elfs: &[DependencyElf], arch: &str) -> Vec<String> {
     excluded.into_iter().collect()
 }
 
+/// Some .deb builders leak a private umask (077) into the payload: directories
+/// 0700, files 0600, helpers 0700. Installed root-owned, nobody but root could
+/// launch the app — launchers can't read the .desktop/icon, and the app can't
+/// read its own asar archive. Add only the missing group/other read bits
+/// (plus execute where a file is executable at all); ownership and special
+/// bits are left alone. Returns how many entries changed.
+fn fix_payload_permissions(tree: &Path) -> Res<usize> {
+    let mut changed = 0;
+    let mut stack = vec![tree.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|e| e.to_string())?;
+            let file_type = metadata.file_type();
+            let add = if file_type.is_dir() {
+                stack.push(path.clone());
+                0o055
+            } else if file_type.is_file() {
+                0o044 | if metadata.mode() & 0o111 != 0 { 0o011 } else { 0 }
+            } else {
+                continue; // symlinks and everything else: never followed or chmodded
+            };
+            let mode = metadata.mode() & 0o7777;
+            if mode & add != add {
+                fs::set_permissions(&path, fs::Permissions::from_mode(mode | add))
+                    .map_err(|e| format!("can't chmod {}: {e}", path.display()))?;
+                changed += 1;
+            }
+        }
+    }
+    Ok(changed)
+}
+
 fn prebuild_exclusions(tree: &Path, arch: &str) -> Res<Vec<String>> {
     let mut elfs = Vec::new();
     let mut stack = vec![tree.to_path_buf()];
@@ -2480,6 +2514,12 @@ fn build_and_install_with(
             fix.scriptlets.join(", ")));
     }
     fs::write(&spec_path, &fix.text).map_err(|e| format!("can't write the spec: {e}"))?;
+    let adjusted = fix_payload_permissions(&dir)?;
+    if adjusted > 0 {
+        info(&format!(
+            "added missing world permissions to {adjusted} payload entries (the .deb shipped them private to root)"
+        ));
+    }
 
     step(Stage::Building, "Building the rpm");
     let t = Instant::now();
@@ -2895,6 +2935,36 @@ mod tests {
             addon("/opt/tool-musl.node", 62, &["libc.so"]),
         ];
         assert!(dependency_exclusions(&elfs, "x86_64").is_empty());
+    }
+
+    #[test]
+    fn payload_permissions_add_only_missing_other_bits() {
+        let work = temporary_dir("payload-perms");
+        let tree = work.join("tree");
+        let sub = tree.join("opt/App");
+        fs::create_dir_all(&sub).unwrap();
+        let make = |path: &Path, mode: u32| {
+            fs::write(path, b"x").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+        };
+        make(&sub.join("data.txt"), 0o600);
+        make(&sub.join("tool"), 0o700);
+        make(&sub.join("already.txt"), 0o644);
+        make(&sub.join("setuid-tool"), 0o4700);
+        make(&work.join("outside.txt"), 0o600);
+        std::os::unix::fs::symlink(work.join("outside.txt"), tree.join("link-out")).unwrap();
+        std::os::unix::fs::symlink(sub.join("data.txt"), tree.join("link-in")).unwrap();
+        fs::set_permissions(&sub, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(fix_payload_permissions(&tree).unwrap(), 4);
+        let mode = |p: &Path| fs::metadata(p).unwrap().mode() & 0o7777;
+        assert_eq!(mode(&sub), 0o755);
+        assert_eq!(mode(&sub.join("data.txt")), 0o644);
+        assert_eq!(mode(&sub.join("tool")), 0o755);
+        assert_eq!(mode(&sub.join("already.txt")), 0o644);
+        assert_eq!(mode(&sub.join("setuid-tool")), 0o4755);
+        // Symlink targets outside the payload stay untouched.
+        assert_eq!(mode(&work.join("outside.txt")), 0o600);
+        fs::remove_dir_all(work).unwrap();
     }
 
     #[test]
