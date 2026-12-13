@@ -790,7 +790,25 @@ fn alien_generate(deb: &Path, work: &Path, scripts: bool) -> Res<PathBuf> {
         Ok(Some(new.into_iter().next().unwrap()))
     };
 
-    if let Some(dir) = try_alien(deb)? {
+    // alien reads the data member twice (file list, then extraction); with a compressed payload
+    // that's two full single-threaded decompressions. Decompress it once up front instead.
+    let plain = match decompress_payload(deb, work) {
+        Ok(p) => p,
+        Err(e) => {
+            if interrupted() {
+                return Err(STOPPED.into());
+            }
+            warn(&format!(
+                "couldn't pre-decompress the payload ({e}); alien will read the original"
+            ));
+            None
+        }
+    };
+    let first = try_alien(plain.as_deref().unwrap_or(deb));
+    if let Some(p) = &plain {
+        remove_scratch(p);
+    }
+    if let Some(dir) = first? {
         return Ok(dir);
     }
     step(Stage::Repacking, "Repacking the .deb so alien can read it");
@@ -813,7 +831,8 @@ fn alien_generate(deb: &Path, work: &Path, scripts: bool) -> Res<PathBuf> {
         &[
             DPKG_DEB,
             "--root-owner-group",
-            "-Zxz",
+            // only alien reads it, locally: compressing would just cost time twice
+            "-Znone",
             "-b",
             &w(&raw)?,
             &w(&repacked)?,
@@ -827,8 +846,191 @@ fn alien_generate(deb: &Path, work: &Path, scripts: bool) -> Res<PathBuf> {
         ));
     }
     trash_or_keep(&raw);
-    try_alien(&repacked)?
+    let second = try_alien(&repacked);
+    remove_scratch(&repacked);
+    second?
         .ok_or_else(|| "alien failed on the original and on a repacked .deb (see the log)".into())
+}
+
+/// Deletes an intermediate file deb2rpm generated itself (multi-GB, regenerable): it doesn't
+/// belong in the Trash.
+fn remove_scratch(p: &Path) {
+    if let Err(e) = fs::remove_file(p) {
+        if e.kind() != io::ErrorKind::NotFound {
+            warn(&format!("couldn't remove {}: {e}", p.display()));
+        }
+    }
+}
+
+const AR_MAGIC: &[u8] = b"!<arch>\n";
+const AR_HEADER: usize = 60;
+/// The ar size field is 10 decimal digits.
+const AR_MAX_SIZE: u64 = 9_999_999_999;
+
+struct ArMember {
+    name: String,
+    offset: u64,
+    size: u64,
+}
+
+fn ar_members(file: &mut fs::File) -> Res<Vec<ArMember>> {
+    use std::io::{Seek, SeekFrom};
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    if magic != AR_MAGIC {
+        return Err("not an ar archive".into());
+    }
+    let mut members = Vec::new();
+    let mut pos = 8u64;
+    while pos < len {
+        let mut h = [0u8; AR_HEADER];
+        file.read_exact(&mut h).map_err(|e| e.to_string())?;
+        if &h[58..60] != b"`\n" {
+            return Err("bad ar member header".into());
+        }
+        let field = |r: std::ops::Range<usize>| String::from_utf8_lossy(&h[r]).trim().to_string();
+        let name = field(0..16).trim_end_matches('/').to_string();
+        let size: u64 = field(48..58)
+            .parse()
+            .map_err(|_| "bad ar member size".to_string())?;
+        let offset = pos + AR_HEADER as u64;
+        if offset + size > len {
+            return Err("truncated ar member".into());
+        }
+        members.push(ArMember { name, offset, size });
+        pos = offset + size + (size & 1);
+        file.seek(SeekFrom::Start(pos)).map_err(|e| e.to_string())?;
+    }
+    Ok(members)
+}
+
+fn ar_header(name: &str, size: u64) -> Vec<u8> {
+    format!("{name:<16}{:<12}{:<6}{:<6}{:<8}{size:<10}`\n", 0, 0, 0, "100644").into_bytes()
+}
+
+/// Writes `work/plain.deb`: the same .deb with its data member stored uncompressed (`data.tar`),
+/// streamed through one (multi-threaded where supported) decompression. Returns None when the
+/// payload is already uncompressed or the format isn't one to rewrite.
+fn decompress_payload(deb: &Path, work: &Path) -> Res<Option<PathBuf>> {
+    use std::io::{Seek, SeekFrom};
+    let mut src = fs::File::open(deb).map_err(|e| e.to_string())?;
+    let members = ar_members(&mut src)?;
+    let data = members
+        .iter()
+        .position(|m| m.name.starts_with("data.tar"))
+        .ok_or("no data member")?;
+    let tool: &[&str] = match members[data].name.as_str() {
+        "data.tar.xz" | "data.tar.lzma" => &["/usr/bin/xz", "-dc", "-T0"],
+        "data.tar.zst" => &["/usr/bin/zstd", "-dcq"],
+        "data.tar.gz" => &["/usr/bin/gzip", "-dc"],
+        "data.tar.bz2" => &["/usr/bin/bzip2", "-dc"],
+        _ => return Ok(None),
+    };
+    if !Path::new(tool[0]).exists() {
+        return Ok(None);
+    }
+    let out_path = work.join("plain.deb");
+    let result = (|| -> Res<()> {
+        let mut out = io::BufWriter::with_capacity(
+            1 << 20,
+            fs::File::create(&out_path).map_err(|e| e.to_string())?,
+        );
+        let w = |e: io::Error| format!("writing {}: {e}", out_path.display());
+        out.write_all(AR_MAGIC).map_err(w)?;
+        for (i, m) in members.iter().enumerate() {
+            if i == data {
+                break;
+            }
+            out.write_all(&ar_header(&m.name, m.size)).map_err(w)?;
+            src.seek(SeekFrom::Start(m.offset)).map_err(|e| e.to_string())?;
+            let copied = io::copy(&mut (&mut src).take(m.size), &mut out).map_err(w)?;
+            if copied != m.size {
+                return Err("short read from the .deb".into());
+            }
+            if m.size & 1 == 1 {
+                out.write_all(b"\n").map_err(w)?;
+            }
+        }
+        let header_at = out.stream_position().map_err(w)?;
+        out.write_all(&ar_header("data.tar", 0)).map_err(w)?;
+
+        log(&format!(
+            "$ {} < {}:{}\n",
+            tool.join(" "),
+            deb.display(),
+            members[data].name
+        ));
+        src.seek(SeekFrom::Start(members[data].offset))
+            .map_err(|e| e.to_string())?;
+        let input = src.try_clone().map_err(|e| e.to_string())?;
+        // The child reads exactly the member's bytes from a pipe fed by a thread.
+        let mut child = Command::new(tool[0])
+            .args(&tool[1..])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .process_group(0)
+            .spawn()
+            .map_err(|e| format!("can't run {}: {e}", tool[0]))?;
+        let mut stdin = child.stdin.take().ok_or("missing stdin pipe")?;
+        let size = members[data].size;
+        let feeder = std::thread::spawn(move || {
+            // EPIPE when the child stops early is reported by the child itself.
+            let _ = io::copy(&mut input.take(size), &mut stdin);
+        });
+        let mut stdout = child.stdout.take().ok_or("missing stdout pipe")?;
+        let mut buf = vec![0u8; 1 << 20];
+        let mut total = 0u64;
+        let copy = loop {
+            if interrupted() {
+                break Err(STOPPED.to_string());
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => break Ok(()),
+                Ok(n) => {
+                    total += n as u64;
+                    if let Err(e) = out.write_all(&buf[..n]) {
+                        break Err(w(e));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(e.to_string()),
+            }
+        };
+        if copy.is_err() {
+            unsafe { kill(-(child.id() as i32), 15) };
+        }
+        drop(stdout);
+        let mut stderr = String::new();
+        if let Some(mut e) = child.stderr.take() {
+            let _ = e.read_to_string(&mut stderr);
+        }
+        let status = child.wait().map_err(|e| e.to_string())?;
+        let _ = feeder.join();
+        copy?;
+        if !status.success() {
+            return Err(format!("{} failed: {}", tool[0], tail(&stderr, 4)));
+        }
+        if total > AR_MAX_SIZE {
+            return Err("uncompressed payload too large for an ar member".into());
+        }
+        if total & 1 == 1 {
+            out.write_all(b"\n").map_err(w)?;
+        }
+        // members after data (rare, ignored by dpkg) are dropped
+        out.seek(SeekFrom::Start(header_at)).map_err(w)?;
+        out.write_all(&ar_header("data.tar", total)).map_err(w)?;
+        out.flush().map_err(w)?;
+        Ok(())
+    })();
+    match result {
+        Ok(()) => Ok(Some(out_path)),
+        Err(e) => {
+            remove_scratch(&out_path);
+            Err(e)
+        }
+    }
 }
 
 fn dirs_in(dir: &Path) -> HashSet<PathBuf> {
@@ -1427,11 +1629,9 @@ fn is_node_prebuild(path: &str) -> bool {
     if path.ends_with(".node") {
         return true;
     }
-    // FFI packages also ship shared libraries. Limit these to files directly
-    // inside a platform-specific package, not arbitrary vendored .so files.
-    if !path.ends_with(".so") {
-        return false;
-    }
+    // FFI packages also ship shared libraries, and the Claude Agent SDK
+    // ships its CLI as an extensionless executable. Limit these to files
+    // directly inside a platform-specific package, not arbitrary vendored files.
     let parts: Vec<_> = relative.split('/').collect();
     let expected = if relative.starts_with('@') { 3 } else { 2 };
     if parts.len() != expected {
@@ -1564,6 +1764,13 @@ fn dependency_exclusions(elfs: &[DependencyElf], arch: &str) -> Vec<String> {
                     .replace("/prebuilds/linuxmusl-", "/prebuilds/linux-")
                     .replace("-musl", "-glibc")
                     .replace(".musl.node", ".node"),
+                // No libc suffix names the glibc build, e.g.
+                // claude-agent-sdk-linux-x64-musl/claude ->
+                // claude-agent-sdk-linux-x64/claude.
+                candidate
+                    .replace("/prebuilds/linuxmusl-", "/prebuilds/linux-")
+                    .replace("-musl", "")
+                    .replace(".musl.node", ".node"),
             ]
         } else {
             vec![candidate]
@@ -1662,10 +1869,10 @@ fn rpmbuild(dir: &Path, spec: &Path, arch: &str, work: &Path, excluded: &[String
     // files the unprivileged user can't stat the "real" owner of.
     // No post-processing: Fedora's brp scripts strip binaries, byte-compile Python, rewrite shebangs and
     // add build-id links — the payload must stay byte-identical to the .deb.
-    // Low-cost zstd compression and bounded RPM workers keep local conversions
-    // responsive. Use at most half the available CPUs, capped at two workers.
+    // Low-cost zstd compression; payload compression dominates build time on big packages, so use
+    // half the available CPUs (leaving the desktop the other half), capped at eight workers.
     let workers = std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(1, 2))
+        .map(|n| (n.get() / 2).clamp(1, 8))
         .unwrap_or(1);
     let payload = format!("_binary_payload w3T{workers}.zstdio");
     let build_cpus = format!("_smp_build_ncpus {workers}");
@@ -2209,11 +2416,12 @@ fn build_and_install_with(
     work: &Path,
     mut install: impl FnMut(&str, &[&str]) -> Res<bool>,
 ) -> Res<()> {
-    // space: unpacked tree (twice while alien copies) + the rpm
+    // space: the uncompressed-payload copy of the .deb, the unpacked tree (twice while alien
+    // copies) + the rpm
     let need = deb
         .installed_kb
         .saturating_mul(1024)
-        .saturating_mul(3)
+        .saturating_mul(4)
         .saturating_add(
             fs::metadata(&deb.path)
                 .map(|m| m.len())
@@ -2420,6 +2628,61 @@ mod tests {
     }
 
     #[test]
+    fn decompressed_payload_deb_matches_the_original() {
+        let _guard = fork_lock_test_guard();
+        let dir = temporary_dir("plain-deb");
+        let root = dir.join("root");
+        fs::create_dir_all(root.join("DEBIAN")).unwrap();
+        fs::create_dir_all(root.join("opt/probe")).unwrap();
+        fs::write(
+            root.join("DEBIAN/control"),
+            "Package: probe\nVersion: 1.0\nArchitecture: all\n\
+             Maintainer: Probe <probe@example.invalid>\nDescription: probe\n",
+        )
+        .unwrap();
+        // odd sizes exercise ar padding
+        fs::write(root.join("opt/probe/a"), "x".repeat(4097)).unwrap();
+        fs::write(root.join("opt/probe/b"), b"odd").unwrap();
+        for comp in ["xz", "zstd", "gzip", "none"] {
+            let deb = dir.join(format!("probe-{comp}.deb"));
+            let out = Command::new(DPKG_DEB)
+                .args([
+                    "--root-owner-group",
+                    &format!("-Z{comp}"),
+                    "-b",
+                    root.to_str().unwrap(),
+                    deb.to_str().unwrap(),
+                ])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let work = dir.join(format!("work-{comp}"));
+            fs::create_dir(&work).unwrap();
+            let plain = decompress_payload(&deb, &work).unwrap();
+            if comp == "none" {
+                assert!(plain.is_none());
+                continue;
+            }
+            let plain = plain.unwrap();
+            let tarfile = |p: &Path| {
+                let o = Command::new(DPKG_DEB)
+                    .arg("--fsys-tarfile")
+                    .arg(p)
+                    .output()
+                    .unwrap();
+                assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+                o.stdout
+            };
+            assert_eq!(tarfile(&deb), tarfile(&plain), "{comp}");
+            let members = ar_members(&mut fs::File::open(&plain).unwrap()).unwrap();
+            assert_eq!(members.last().unwrap().name, "data.tar");
+            let info = |p: &Path| Command::new(DPKG_DEB).arg("-f").arg(p).output().unwrap().stdout;
+            assert_eq!(info(&deb), info(&plain));
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn payload_file_overlap_is_left_to_the_install_transaction() {
         let _guard = fork_lock_test_guard();
         // Use an existing owned file to reproduce the old pre-install veto.
@@ -2599,6 +2862,11 @@ mod tests {
             (
                 "prebuilds/linux-x64/a.musl.node",
                 "prebuilds/linux-x64/a.node",
+                "libc.musl-x86_64.so.1",
+            ),
+            (
+                "@anthropic-ai/claude-agent-sdk-linux-x64-musl/claude",
+                "@anthropic-ai/claude-agent-sdk-linux-x64/claude",
                 "libc.musl-x86_64.so.1",
             ),
         ] {
@@ -2950,7 +3218,7 @@ mod tests {
         .unwrap();
         assert!(payload_flags.ok);
         assert!(
-            matches!(payload_flags.stdout.trim(), "3T1" | "3T2"),
+            matches!(payload_flags.stdout.trim(), "3T1" | "3T2" | "3T3" | "3T4" | "3T5" | "3T6" | "3T7" | "3T8"),
             "{}",
             payload_flags.stdout
         );
